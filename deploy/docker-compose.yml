@@ -135,6 +135,7 @@ services:
       MOBIUS_HOST: mobius
       MOBIUS_HTTP_PORT: "7579"
       MQTT_HOST: mosquitto
+      MQTT_PORT: "1883"
       KAFKA_ADVERTISED_HOST: kafka
       KAFKA_PORT: "19092"
       REDIS_HOST: redis

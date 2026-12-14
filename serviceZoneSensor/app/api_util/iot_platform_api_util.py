@@ -1,8 +1,36 @@
 import json
+import socket
 from urllib.parse import urlparse
 from api_util.http_request import http_get, http_post
 from api_util.mqtt_request import subscribing_once
 from api_util.iot_platform_dto.post_cin_dto import M2MPostCinDTO
+
+# 센서 에이전트가 사용하는 oneM2M 리소스 타입: CNT(3), CIN(4), SUB(23)
+REQUIRED_RESOURCE_TYPES = [3, 4, 23]
+
+def check_iot_platform_status(cse_url, mqtt_host, mqtt_port, timeout=5):
+    """IoT Platform(Mobius) 연동 상태 점검
+
+    - CSEBase 조회(HTTP)로 oneM2M 요청 가능 여부와 지원 리소스 타입을 확인한다.
+    - 구독 알림 전달용 MQTT 브로커에 TCP 접속이 가능한지 확인한다.
+    """
+    status = {"http": False, "mqtt": False, "cse": None, "unsupported_resource_types": []}
+
+    cse = http_get(cse_url, iotPlatform = True)
+    if cse is not None and "m2m:cb" in cse:
+        cb = cse["m2m:cb"]
+        supported_types = cb.get("srt", [])
+        status["http"] = True
+        status["cse"] = {"rn": cb.get("rn"), "csi": cb.get("csi"), "srv": cb.get("srv")}
+        status["unsupported_resource_types"] = [ty for ty in REQUIRED_RESOURCE_TYPES if ty not in supported_types]
+
+    try:
+        with socket.create_connection((mqtt_host, int(mqtt_port)), timeout=timeout):
+            status["mqtt"] = True
+    except OSError as err:
+        print(f"MQTT broker is not reachable ({mqtt_host}:{mqtt_port}): {err}")
+
+    return status
 
 def get_iot_platform_cnt_lbl(url):
     cnt_dict = json.loads(http_get(url, iotPlatform = True).text)

@@ -7,7 +7,7 @@ import uuid
 import time
 
 from kafka_broker.common_kafka import setup_consumer, setup_producer, send_message
-from api_util.iot_platform_api_util import get_iot_platform_sub_nu, post_iot_platform_sensing_cin, wating_sensor_ready, all_cin_get_uri
+from api_util.iot_platform_api_util import get_iot_platform_sub_nu, post_iot_platform_sensing_cin, wating_sensor_ready, all_cin_get_uri, check_iot_platform_status
 from api_util.data_hub_api_util import post_data_hub_sensing_cin
 
 # Config 파일 로드
@@ -31,6 +31,8 @@ KAFKA_GROUP_ID = get_config('KAFKA', 'KAFKA_GROUP_ID')
 # API 섹션에서 기본 변수 로드
 IOTTPLATFORM_URL_HOST = get_config('API', 'IOTTPLATFORM_URL_HOST')
 IOTPLATFORM_HTTP_PORT = get_config('API', 'IOTPLATFORM_HTTP_PORT')
+# 구독 알림 전달용 MQTT 브로커 (IoT Platform 과 다른 호스트에서 운영할 수 있다)
+IOTPLATFORM_MQTT_HOST = get_config('API', 'IOTPLATFORM_MQTT_HOST')
 IOTPLATFORM_MQTT_PORT = get_config('API', 'IOTPLATFORM_MQTT_PORT')
 IOTPLATFORM_URL_HTTP = get_config('API', 'IOTPLATFORM_URL_HTTP')
 IOTPLATFORM_URL_MQTT = get_config('API', 'IOTPLATFORM_URL_MQTT')
@@ -50,6 +52,17 @@ logger.addHandler(handler)
 logger.setLevel(logging.INFO)
 
 logger.info(f"Service ID: {SERVICE_ID}")
+
+# IoT Platform(Mobius) 연동 상태 사전 점검
+IOTPLATFORM_CSE_URL = IOTPLATFORM_URL_HTTP.format(IOTTPLATFORM_URL_HOST, IOTPLATFORM_HTTP_PORT).rstrip('/')
+iot_platform_status = check_iot_platform_status(IOTPLATFORM_CSE_URL, IOTPLATFORM_MQTT_HOST, IOTPLATFORM_MQTT_PORT)
+logger.info(f"IoT Platform status: {iot_platform_status}")
+if not iot_platform_status['http']:
+    logger.warning(f"IoT Platform is not reachable: {IOTPLATFORM_CSE_URL}")
+if not iot_platform_status['mqtt']:
+    logger.warning(f"MQTT broker is not reachable: {IOTPLATFORM_MQTT_HOST}:{IOTPLATFORM_MQTT_PORT}")
+if iot_platform_status['unsupported_resource_types']:
+    logger.warning(f"IoT Platform does not support resource types: {iot_platform_status['unsupported_resource_types']}")
 
 KAFKA_GROUP_ID = SERVICE_ID + '_' + ENGINE_TYPE
 

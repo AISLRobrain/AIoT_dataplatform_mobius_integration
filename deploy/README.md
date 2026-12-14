@@ -88,6 +88,13 @@ mvn spring-boot:run -Dspring-boot.run.profiles=local
 
 `DATAHUB_URL`(=`url.iotdatahub.http`) 을 비워 두면 Data Hub 연동(Dataset/DataFlow 생성)을 건너뛰고 Mobius 만으로 동작합니다.
 
+기동 후 Mobius 연동 상태를 확인합니다.
+
+```bash
+curl http://localhost:9090/iotplatform/status
+# {"status":"UP","http":{"reachable":true,...},"cse":{"name":"Mobius","cseId":"/Mobius2",...},"mqtt":{"reachable":true,...}}
+```
+
 ### Service Zone Sensor
 
 `config.ini` 의 각 항목은 같은 이름의 환경 변수로 덮어쓸 수 있습니다.
@@ -96,7 +103,8 @@ mvn spring-boot:run -Dspring-boot.run.profiles=local
 cd serviceZoneSensor/app
 export SERVICE_ID=<서비스_ID> SENSOR_TYPE=<센서_타입>
 export KAFKA_HOST=localhost KAFKA_PORT=9092
-export IOTTPLATFORM_URL_HOST=localhost IOTPLATFORM_HTTP_PORT=7579 IOTPLATFORM_MQTT_PORT=1883
+export IOTTPLATFORM_URL_HOST=localhost IOTPLATFORM_HTTP_PORT=7579
+export IOTPLATFORM_MQTT_HOST=localhost IOTPLATFORM_MQTT_PORT=1883
 export DATAHUB_URL_HOST_INGEST_ENDPOINT=      # 비워 두면 Data Hub 적재 생략
 python3 main.py
 ```

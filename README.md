@@ -20,6 +20,7 @@ KETI Mobius(oneM2M) 오픈소스와 함께 바로 실행하고 운영할 수 있
 - [실행 방법](#실행-방법)
 - [개발 가이드](#개발-가이드)
 - [트러블슈팅](#트러블슈팅)
+- [버전](#버전)
 - [라이선스](#라이선스)
 - [참고 자료](#참고-자료)
 
@@ -35,6 +36,7 @@ AIoT 데이터 플랫폼은 AI 모델 학습에 쓸 센서 데이터를 oneM2M �
 - Kafka 기반 모듈 간 비동기 메시징과 센서 컨트롤러 연계
 - KETI Mobius, MQTT 브로커, Kafka, PostgreSQL, Redis 를 Docker Compose 로 일괄 실행
 - Data Hub 없이 Mobius 만으로 동작하는 로컬 연동 프로파일
+- Mobius·MQTT 브로커 연동 상태 점검 API
 
 ---
 
@@ -46,6 +48,7 @@ Mobius 연동 버전은 같은 파이프라인을 Mobius 오픈소스와 함께 
 | 구분 | 기존 공개 버전 | Mobius 연동 버전 |
 |------|------|------|
 | 실행 환경 | 외부에 미리 구축된 Mobius·Data Hub 서버 주소에 의존 | KETI Mobius 오픈소스를 포함한 전체 환경을 Docker Compose 로 일괄 실행, Data Hub 없이도 동작 |
+| 연동 상태 확인 | 요청 실패 후 로그로 확인 | `GET /iotplatform/status` 로 Mobius·MQTT 브로커 상태(UP/DEGRADED/DOWN) 점검 |
 
 ---
 
@@ -58,6 +61,8 @@ git clone https://github.com/AISLRobrain/AIoT_dataplatform_mobius_integration.gi
 cd AIoT_dataplatform_mobius_integration/deploy
 cp .env.example .env                         # MOBIUS_SUPERUSER, POSTGRES_PASSWORD 값 변경
 docker compose --profile app up -d --build   # Mobius + MQTT + Kafka + PostgreSQL + Redis + Service Manager
+
+curl http://localhost:9090/iotplatform/status   # Mobius 연동 상태 확인 ("status": "UP")
 ```
 
 실행 환경의 구성과 설정은 [deploy/README.md](./deploy/README.md)를 참고하세요.
@@ -96,6 +101,7 @@ Mobius (CSEBase)
 | 기능 | 제공 방식 | 설명 |
 |------|------|------|
 | 통합 실행 환경 | `deploy/docker-compose.yml` | KETI Mobius 오픈소스, MQTT 브로커, Kafka, PostgreSQL, Redis, Service Manager 일괄 실행 |
+| 연동 상태 점검 | `GET /iotplatform/status` | CSEBase 조회, 지원 리소스 타입, MQTT 브로커 접속 여부 점검 |
 
 ---
 
@@ -189,6 +195,60 @@ http://localhost:9090/api-docs
 ```
 
 **Response**: 200 OK
+
+#### 4. IoT 플랫폼 연동 상태 점검
+
+**GET** `/iotplatform/status`
+
+IoT 플랫폼(Mobius)과의 연동 상태를 점검합니다.
+
+- CSEBase 리소스 조회로 oneM2M HTTP 요청 가능 여부와 응답 시간을 확인합니다.
+- CSE가 지원하는 리소스 타입(`srt`)에 본 플랫폼이 사용하는 AE, Container, ContentInstance, Subscription이 포함되는지 확인합니다.
+- 구독(Subscription) 알림 전달에 사용하는 MQTT 브로커의 접속 가능 여부를 확인합니다.
+
+| `status` | HTTP 응답 | 의미 |
+|----------|-----------|------|
+| `UP` | 200 | Mobius, MQTT 브로커 모두 정상 |
+| `DEGRADED` | 200 | 리소스 요청은 가능하지만 MQTT 브로커 접속 불가 또는 필수 리소스 타입 미지원 |
+| `DOWN` | 503 | CSEBase 조회 실패 (IoT 플랫폼 사용 불가) |
+
+**Response** (예시):
+```json
+{
+  "status": "UP",
+  "checkedAt": "2026-12-14T16:37:31.88811",
+  "http": {
+    "url": "http://localhost:7579/Mobius",
+    "reachable": true,
+    "statusCode": 200,
+    "responseStatusCode": "2000",
+    "responseTimeMs": 13,
+    "message": null
+  },
+  "cse": {
+    "name": "Mobius",
+    "cseId": "/Mobius2",
+    "resourceId": "5-2026121407235281500001000",
+    "supportedReleaseVersions": ["1", "2", "2a"],
+    "supportedResourceTypes": [1, 2, 3, 4, 5, 9, 10, 13, 14, 16, 23, 24, 27, 28],
+    "unsupportedRequiredResourceTypes": [],
+    "pointOfAccess": ["http://172.21.0.6:7579"]
+  },
+  "mqtt": {
+    "host": "localhost",
+    "port": 1883,
+    "reachable": true,
+    "responseTimeMs": 1,
+    "message": null
+  }
+}
+```
+
+Service Zone Sensor도 기동 시 같은 항목(CSEBase 조회, MQTT 브로커 접속)을 점검하여 결과를 로그로 남깁니다.
+
+```
+INFO - IoT Platform status: {'http': True, 'mqtt': True, 'cse': {'rn': 'Mobius', 'csi': '/Mobius2', 'srv': ['1', '2', '2a']}, 'unsupported_resource_types': []}
+```
 
 ---
 
@@ -509,6 +569,7 @@ spring.data.redis.port=6379
 # IoT Platform URL
 url.iotplatform.http=http://203.250.148.120:20519
 url.iotplatform.mqtt=mqtt://203.250.148.120
+iotplatform.mqtt.port=20516
 
 # Data Hub URL
 url.iotdatahub.http=http://203.250.148.119:20517
@@ -554,6 +615,7 @@ KAFKA_GROUP_ID = sensor_controller
 [API]
 IOTTPLATFORM_URL_HOST = 203.250.148.120
 IOTPLATFORM_HTTP_PORT = 20519
+IOTPLATFORM_MQTT_HOST = 203.250.148.120
 IOTPLATFORM_MQTT_PORT = 20516
 IOTPLATFORM_URL_HTTP = http://{}:{}/Mobius/
 IOTPLATFORM_URL_MQTT = mqtt://{}:{}/{}/ct=json
@@ -760,6 +822,16 @@ python3 main.py
 **해결**:
 - `config.ini`의 MQTT 설정 확인
 - IoT Platform의 MQTT 브로커가 실행 중인지 확인
+
+---
+
+## 버전
+
+현재 버전은 **v0.1** 입니다.
+
+| 버전 | 주요 내용 |
+|------|------|
+| v0.1 | KETI Mobius 통합 실행 환경(Docker Compose)과 Mobius 연동 상태 점검 API |
 
 ---
 
