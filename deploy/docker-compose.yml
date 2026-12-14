@@ -1,0 +1,150 @@
+# AIoT 데이터 플랫폼 통합 실행 환경
+#
+#   IoT Platform : KETI Mobius (oneM2M IN-CSE)  +  MQTT 브로커(구독 알림 전달)
+#   메시징        : Apache Kafka (KRaft 단일 노드)
+#   메타데이터     : PostgreSQL, Redis
+#
+# 사용법
+#   cp .env.example .env                       # 값 수정
+#   docker compose up -d --build               # 인프라(Mobius, MQTT, Kafka, PostgreSQL, Redis)
+#   docker compose --profile app up -d --build # 인프라 + Service Manager
+#   docker compose ps
+name: aiot-dataplatform
+
+services:
+  # ---------------------------------------------------------------------------
+  # IoT Platform (Mobius)
+  # ---------------------------------------------------------------------------
+  mobius:
+    build:
+      context: ./mobius
+      args:
+        MOBIUS_REF: ${MOBIUS_REF:-3.2.0}
+    image: aiot-dataplatform/mobius:${MOBIUS_REF:-3.2.0}
+    restart: unless-stopped
+    depends_on:
+      mosquitto:
+        condition: service_started
+    environment:
+      MOBIUS_CSE_BASE: ${MOBIUS_CSE_BASE:-Mobius}
+      MOBIUS_CSE_ID: ${MOBIUS_CSE_ID:-/Mobius2}
+      MOBIUS_SP_ID: ${MOBIUS_SP_ID:-//keti.re.kr}
+      MOBIUS_SUPERUSER: ${MOBIUS_SUPERUSER:?MOBIUS_SUPERUSER 값을 .env 에 설정하세요}
+      MOBIUS_PORT: "7579"
+      MOBIUS_MQTT_BROKER: mosquitto
+      MOBIUS_MQTT_PORT: "1883"
+    ports:
+      - "${MOBIUS_HTTP_PORT:-7579}:7579"
+    volumes:
+      - mobius-data:/data
+    healthcheck:
+      test: ["CMD", "/opt/aiot/healthcheck.sh"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  mosquitto:
+    image: eclipse-mosquitto:2
+    restart: unless-stopped
+    ports:
+      - "${MQTT_PORT:-1883}:1883"
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto-data:/mosquitto/data
+
+  # ---------------------------------------------------------------------------
+  # 메시지 브로커 (Kafka, KRaft 단일 노드)
+  #   - 컨테이너 내부 접속: kafka:19092
+  #   - 호스트 접속       : KAFKA_ADVERTISED_HOST:KAFKA_PORT
+  # ---------------------------------------------------------------------------
+  kafka:
+    image: apache/kafka:3.7.0
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:19092,EXTERNAL://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:19092,EXTERNAL://${KAFKA_ADVERTISED_HOST:-localhost}:${KAFKA_PORT:-9092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    ports:
+      - "${KAFKA_PORT:-9092}:9092"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+
+  # ---------------------------------------------------------------------------
+  # Service Manager 메타데이터 저장소
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:14
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: intelligence_sensor_platform
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 값을 .env 에 설정하세요}
+    ports:
+      - "${POSTGRES_PORT:-5431}:5432"
+    volumes:
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-d", "intelligence_sensor_platform"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+
+  # ---------------------------------------------------------------------------
+  # Service Manager (선택 실행: docker compose --profile app up -d --build)
+  #   - local 프로파일(application-local.properties)로 위 인프라에 연결한다.
+  # ---------------------------------------------------------------------------
+  servicemanager:
+    profiles: ["app"]
+    build:
+      context: ../servicemanager
+      dockerfile: dockerfile
+    image: aiot-dataplatform/servicemanager:latest
+    restart: unless-stopped
+    depends_on:
+      mobius:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+      redis:
+        condition: service_started
+    environment:
+      SPRING_PROFILES_ACTIVE: local
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 값을 .env 에 설정하세요}
+      MOBIUS_HOST: mobius
+      MOBIUS_HTTP_PORT: "7579"
+      MQTT_HOST: mosquitto
+      KAFKA_ADVERTISED_HOST: kafka
+      KAFKA_PORT: "19092"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      DATAHUB_URL: ${DATAHUB_URL:-}
+    ports:
+      - "${SERVICE_MANAGER_PORT:-9090}:9090"
+
+volumes:
+  mobius-data:
+  mosquitto-data:
+  kafka-data:
+  postgres-data:
