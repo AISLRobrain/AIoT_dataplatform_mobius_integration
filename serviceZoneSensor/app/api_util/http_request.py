@@ -4,13 +4,16 @@ import json
 import ast
 import numpy as np
 
+# IoT Platform(Mobius) 요청에 사용하는 Originator (X-M2M-Origin)
+IOT_PLATFORM_ORIGIN = 'SOrigin'
+
 def http_get(url, params=None, headers=None, iotPlatform=None):
 
     if iotPlatform == True:
         headers = {
             'Accept': 'application/json',
             'X-M2M-RI': '12345',
-            'X-M2M-Origin': 'SOrigin'
+            'X-M2M-Origin': IOT_PLATFORM_ORIGIN
         }
 
     try:
@@ -41,7 +44,7 @@ def http_post(url, data=None, json=None, headers=None, iotPlatform=None, ty=None
         headers = {
             'Accept': 'application/json',
             'X-M2M-RI': '12345',
-            'X-M2M-Origin': '{{aei}}',
+            'X-M2M-Origin': IOT_PLATFORM_ORIGIN,
             'Content-Type': 'application/vnd.onem2m-res+json; ty={}'.format(ty)
         }
 

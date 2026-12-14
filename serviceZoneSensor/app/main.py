@@ -7,7 +7,7 @@ import uuid
 import time
 
 from kafka_broker.common_kafka import setup_consumer, setup_producer, send_message
-from api_util.iot_platform_api_util import get_iot_platform_sub_nu, post_iot_platform_sensing_cin, wating_sensor_ready, all_cin_get_uri, check_iot_platform_status
+from api_util.iot_platform_api_util import get_iot_platform_sub_nu, post_iot_platform_sensing_cin, wait_sensors_ready, all_cin_get_uri, check_iot_platform_status
 from api_util.data_hub_api_util import post_data_hub_sensing_cin
 
 # Config 파일 로드
@@ -20,6 +20,8 @@ def get_config(section, key):
 
 # COMMON 섹션에서 기본 변수 로드
 ENGINE_TYPE = get_config('COMMON', 'ENGINE_TYPE')
+# 센서 ready 상태 대기 한도(초). 0 이면 제한 없이 대기한다.
+SENSOR_READY_TIMEOUT = float(get_config('COMMON', 'SENSOR_READY_TIMEOUT')) or None
 
 # KAFKA 섹션에서 기본 변수 로드
 KAFKA_HOST = get_config('KAFKA', 'KAFKA_HOST')
@@ -84,44 +86,42 @@ for message in consumer:
             test_paths = message_content['dataResourceInformation']['ioTPlatformInformation']['testDataPath']
             logger.info(f"target_paths: {target_paths}")
 
-            processes = []
-
-            #센서 파라미터 별로 데이터 수집 명령 및 센서 상태 변경
+            # 센서별 상태 구독(SUB)의 알림 주소(nu) 조회
+            state_nu_list = []
             for SENSOR_ID in sensor_list:
-                time.sleep(2)
-                logger.info(f"SENSOR_ID: {SENSOR_ID}")
-
-                SENSOR_TARGET_RESOURCE_PATH = 'http://' + IOTTPLATFORM_URL_HOST + ':' + IOTPLATFORM_HTTP_PORT + next((path for path in target_paths if SENSOR_ID in path), None)
-                SENSOR_TARGET_CNT_PATH = "/".join(SENSOR_TARGET_RESOURCE_PATH.rsplit("/", 1)[:-1])
-
-                logger.info(f"SENSOR_TARGET_CNT_PATH: {SENSOR_TARGET_CNT_PATH}")
-                sensor_ctrl_msg = {
-                    "trainDataPath" : 'http://' + IOTTPLATFORM_URL_HOST + ':' + IOTPLATFORM_HTTP_PORT + next((path for path in train_paths if SENSOR_ID in path), None),
-                    "testDataPath" : 'http://' + IOTTPLATFORM_URL_HOST + ':' + IOTPLATFORM_HTTP_PORT + next((path for path in test_paths if SENSOR_ID in path), None),
-                    "sensorParam" : message_content['sensorParam'][SENSOR_ID]
-                }
-                logger.info(f"sensor_ctrl_msg: {sensor_ctrl_msg}")
-                post_iot_platform_sensing_cin(SENSOR_TARGET_CNT_PATH, sensor_ctrl_msg)
-                logger.info(f"{SENSOR_ID} data collection start")
-                
-                # 센서 상태 SUBSCRIBE(현재: nu = url)
-                # 질문! nu 값에 주소 전체를 적을지 아니면 topic만 적을지
                 SENSOR_STATE_SUBSCRIPTION_RESOURCE_PATH = 'http://' + IOTTPLATFORM_URL_HOST + ':' + IOTPLATFORM_HTTP_PORT + next((path for path in state_paths if SENSOR_ID in path), None)
                 logger.info(f"SENSOR_STATE_SUBSCRIPTION_RESOURCE_PATH: {SENSOR_STATE_SUBSCRIPTION_RESOURCE_PATH}")
                 nu = next(iter(get_iot_platform_sub_nu(SENSOR_STATE_SUBSCRIPTION_RESOURCE_PATH)))
                 logger.info(f"{SENSOR_ID}'s nu: {nu}")
+                state_nu_list.append(nu)
 
-            logger.info(f"{SENSOR_ID} subscribe start")
-                # todo change to multi process
-            wating_sensor_ready(nu, IOTPLATFORM_MQTT_PORT)
+            #센서 파라미터 별로 데이터 수집 명령 및 센서 상태 변경
+            def send_sensing_commands():
+                for SENSOR_ID in sensor_list:
+                    time.sleep(2)
+                    logger.info(f"SENSOR_ID: {SENSOR_ID}")
 
-                # process = multiprocessing.Process(target=wating_sensor_ready, args=(nu, IOTPLATFORM_MQTT_PORT))
-                # logger.info(f"process: {process}")
-                # processes.append(process)
-                # process.start()
-            # for process in processes:
-                # process.join()
-            logger.info(f"{SENSOR_ID} subscribe end")
+                    SENSOR_TARGET_RESOURCE_PATH = 'http://' + IOTTPLATFORM_URL_HOST + ':' + IOTPLATFORM_HTTP_PORT + next((path for path in target_paths if SENSOR_ID in path), None)
+                    SENSOR_TARGET_CNT_PATH = "/".join(SENSOR_TARGET_RESOURCE_PATH.rsplit("/", 1)[:-1])
+
+                    logger.info(f"SENSOR_TARGET_CNT_PATH: {SENSOR_TARGET_CNT_PATH}")
+                    sensor_ctrl_msg = {
+                        "trainDataPath" : 'http://' + IOTTPLATFORM_URL_HOST + ':' + IOTPLATFORM_HTTP_PORT + next((path for path in train_paths if SENSOR_ID in path), None),
+                        "testDataPath" : 'http://' + IOTTPLATFORM_URL_HOST + ':' + IOTPLATFORM_HTTP_PORT + next((path for path in test_paths if SENSOR_ID in path), None),
+                        "sensorParam" : message_content['sensorParam'][SENSOR_ID]
+                    }
+                    logger.info(f"sensor_ctrl_msg: {sensor_ctrl_msg}")
+                    if post_iot_platform_sensing_cin(SENSOR_TARGET_CNT_PATH, sensor_ctrl_msg) is None:
+                        raise RuntimeError(f"{SENSOR_ID} data collection command failed")
+                    logger.info(f"{SENSOR_ID} data collection start")
+
+            # 센서 상태 알림을 먼저 구독한 뒤 수집 명령을 전송한다.
+            # (센서가 명령 직후 ready 를 알려도 알림을 놓치지 않고, 모든 센서의 ready 를 확인한다)
+            logger.info(f"{sensor_list} subscribe start")
+            all_ready, pending_topics = wait_sensors_ready(IOTPLATFORM_MQTT_HOST, IOTPLATFORM_MQTT_PORT, state_nu_list, send_sensing_commands, SENSOR_READY_TIMEOUT)
+            if not all_ready:
+                raise TimeoutError(f"sensor ready timeout: {pending_topics}")
+            logger.info(f"{sensor_list} subscribe end")
             
             data_hub_train_paths = message_content['dataResourceInformation']['dataHubInformation']['rawTrainDataPath']
             data_hub_test_paths = message_content['dataResourceInformation']['dataHubInformation']['rawTestDataPath']

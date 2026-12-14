@@ -144,6 +144,47 @@ services:
     ports:
       - "${SERVICE_MANAGER_PORT:-9090}:9090"
 
+  # ---------------------------------------------------------------------------
+  # 통합 운영 시나리오용 서비스 (scenario 프로파일, deploy/scenario/run_scenario.py 가 실행)
+  #   - sensor-controller: Service Zone Sensor (센서 컨트롤러)
+  #   - virtual-sensor   : 물리 센서를 대신하는 oneM2M 가상 센서
+  # ---------------------------------------------------------------------------
+  sensor-controller:
+    profiles: ["scenario"]
+    build:
+      context: ../serviceZoneSensor
+      dockerfile: dockerfile
+    image: aiot-dataplatform/service-zone-sensor:latest
+    depends_on:
+      mobius:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+    environment: &sensor-environment
+      SERVICE_ID: ${SCENARIO_SERVICE_ID:-scenario_service}
+      SENSOR_TYPE: ${SCENARIO_SENSOR_TYPE:-radar}
+      KAFKA_HOST: kafka
+      KAFKA_PORT: "19092"
+      IOTTPLATFORM_URL_HOST: mobius
+      IOTPLATFORM_HTTP_PORT: "7579"
+      IOTPLATFORM_MQTT_HOST: mosquitto
+      IOTPLATFORM_MQTT_PORT: "1883"
+      DATAHUB_URL_HOST_INGEST_ENDPOINT: ${DATAHUB_INGEST_URL:-}
+      SENSOR_READY_TIMEOUT: ${SCENARIO_SENSOR_READY_TIMEOUT:-120}
+      PYTHONUNBUFFERED: "1"
+
+  virtual-sensor:
+    profiles: ["scenario"]
+    image: aiot-dataplatform/service-zone-sensor:latest
+    command: ["python", "-m", "simulator.virtual_sensor"]
+    depends_on:
+      sensor-controller:
+        condition: service_started
+    environment:
+      <<: *sensor-environment
+      SIM_TRAIN_COUNT: ${SCENARIO_TRAIN_COUNT:-8}
+      SIM_TEST_COUNT: ${SCENARIO_TEST_COUNT:-2}
+
 volumes:
   mobius-data:
   mosquitto-data:

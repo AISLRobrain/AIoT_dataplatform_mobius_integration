@@ -13,6 +13,8 @@ oneM2M IoT 플랫폼은 KETI의 오픈소스 [Mobius](https://github.com/IoTKETI
 | `postgres` | `postgres:14` | 5431 | Service Manager 메타데이터 |
 | `redis` | `redis:7-alpine` | 6379 | 캐시 |
 | `servicemanager` | `servicemanager/dockerfile` 에서 빌드 | 9090 | Service Manager (`app` 프로파일에서만 실행) |
+| `sensor-controller` | `serviceZoneSensor/dockerfile` 에서 빌드 | - | Service Zone Sensor (`scenario` 프로파일) |
+| `virtual-sensor` | 위와 같은 이미지 | - | oneM2M 가상 센서 시뮬레이터 (`scenario` 프로파일) |
 
 ```
 deploy/
@@ -24,7 +26,9 @@ deploy/
 │   ├── init-conf.js             # 환경 변수로 conf.json 생성 (비대화형)
 │   └── healthcheck.sh           # CSEBase 조회 기반 상태 점검
 ├── mosquitto/mosquitto.conf
-└── postgres/init/               # service_manager 스키마 생성
+├── postgres/init/               # service_manager 스키마 생성
+└── scenario/
+    └── run_scenario.py          # Mobius 연동 통합 운영 시나리오
 ```
 
 ## 실행
@@ -108,3 +112,86 @@ export IOTPLATFORM_MQTT_HOST=localhost IOTPLATFORM_MQTT_PORT=1883
 export DATAHUB_URL_HOST_INGEST_ENDPOINT=      # 비워 두면 Data Hub 적재 생략
 python3 main.py
 ```
+
+## 통합 운영 시나리오
+
+물리 센서 없이 서비스 등록부터 데이터 수집, 수집 현황 확인, 리소스 회수까지의 전 구간을 한 번에 검증합니다.
+센서 역할은 가상 센서 시뮬레이터(`serviceZoneSensor/app/simulator/virtual_sensor.py`)가 대신합니다.
+
+```
+Service Manager ──(Kafka)──▶ 센서 컨트롤러 ──(HTTP: target 에 수집 명령)──▶ Mobius ──(MQTT 알림)──▶ 가상 센서
+                                   ▲                                          │                          │
+                                   └──────────(MQTT 알림: state = ready)──────┴◀──(HTTP: train/test 데이터, state)──┘
+```
+
+```bash
+# 1) 인프라 + Service Manager 실행
+cd deploy
+docker compose --profile app up -d --build
+
+# 2) 시나리오 실행 (Python 3 표준 라이브러리만 사용)
+python3 scenario/run_scenario.py
+```
+
+```
+서비스 ID: scenario_1214165533, 센서: Sensor1, Sensor2, Service Manager: http://localhost:9090
+[1/7] IoT 플랫폼 연동 상태 점검 ... OK (UP, CSE Mobius(/Mobius2), 응답 62 ms)
+[2/7] 서비스 등록 및 프로비저닝 ... OK (AE /Mobius/scenario_1214165533, 센서 2개, 구독 4개)
+[3/7] 센서 파라미터 등록 ... OK (파라미터 ID 6ed92639)
+[4/7] 센서 컨트롤러·가상 센서 기동 ... OK (가상 센서 2개 대기 중)
+[5/7] 데이터 수집 실행 ... OK (수집 명령 전송)
+[6/7] 수집 현황 확인 ... OK (학습 16건, 평가 4건, 2384 bytes, 센서 상태 ready)
+[7/7] 서비스 해제 및 리소스 회수 ... OK (센서 2개, 학습 16건, 평가 4건 회수)
+
+결과: 성공 (26.0초)
+```
+
+| 단계 | 요청 | 확인 내용 |
+|------|------|-----------|
+| 1 | `GET /iotplatform/status` | Mobius, MQTT 브로커 상태가 `UP` |
+| 2 | `POST /setup` | Mobius 에 AE, 센서별 Container·Subscription 생성 |
+| 3 | `POST /update/parameters` | 파라미터 조합별 train/test Container 생성 |
+| 4 | `docker compose --profile scenario up` | 센서 컨트롤러 기동, 가상 센서가 수집 명령 알림 구독 |
+| 5 | `POST /run/sensor-controller` | Kafka 로 수집 실행 메시지 전달 |
+| 6 | `GET /iotplatform/resources/{serviceId}` | 학습·평가 데이터 건수, 센서 상태 `ready`, 센서 컨트롤러 완료 응답 |
+| 7 | `DELETE /setup/{serviceId}` | Mobius 리소스와 메타데이터 회수 |
+
+주요 옵션:
+
+| 옵션 | 기본값 | 설명 |
+|------|--------|------|
+| `--service-manager` | `http://localhost:9090` | Service Manager 주소 |
+| `--service-id` | `scenario_<시각>` | 시나리오에 사용할 서비스 ID |
+| `--sensors` | `Sensor1,Sensor2` | 센서 ID 목록 |
+| `--train-count` / `--test-count` | `8` / `2` | 센서별 학습/평가 데이터 건수 |
+| `--timeout` | `120` | 데이터 수집 완료 대기 한도(초) |
+| `--keep` | - | 검증 후 서비스와 컨테이너를 남겨 둠 (리소스 직접 확인용) |
+| `--no-build` | - | 센서 컨트롤러 이미지를 다시 빌드하지 않음 |
+
+실패하면 해당 단계와 원인, 센서 컨트롤러·가상 센서의 최근 로그를 출력하고 종료 코드 1 을 반환합니다.
+
+> 운영 환경에서는 Service Manager 가 서비스 존(Service Zone)에 센서 컨트롤러 컨테이너를 배포합니다.
+> 이 시나리오는 서비스 존 없이 검증할 수 있도록 센서 컨트롤러를 Docker Compose 로 직접 실행합니다.
+> 최적화·ML·필터 매니저는 이 저장소에 포함되지 않으므로, 서비스 등록 시 해당 매니저로의 전파 요청은 실패 로그만 남고 Mobius 연동 검증에는 영향을 주지 않습니다.
+
+### 가상 센서 단독 실행
+
+이미 등록된 서비스에 가상 센서만 붙일 수도 있습니다.
+
+```bash
+cd serviceZoneSensor/app
+export SERVICE_ID=<서비스_ID>
+export IOTTPLATFORM_URL_HOST=localhost IOTPLATFORM_HTTP_PORT=7579
+export IOTPLATFORM_MQTT_HOST=localhost IOTPLATFORM_MQTT_PORT=1883
+python3 -m simulator.virtual_sensor
+```
+
+| 환경 변수 (`config.ini` 의 `[SIMULATOR]`) | 기본값 | 설명 |
+|-------------------------------------------|--------|------|
+| `SIM_SENSOR_IDS` | (자동 탐색) | 대상 센서 ID. 비워 두면 서비스(AE) 하위의 센서를 모두 사용 |
+| `SIM_TRAIN_COUNT` / `SIM_TEST_COUNT` | `8` / `2` | 수집 명령 1건당 생성할 학습/평가 데이터 건수 |
+| `SIM_SAMPLE_SIZE` | `16` | 데이터 1건의 값 개수 |
+| `SIM_INTERVAL` | `0.1` | 데이터 저장 간격(초) |
+| `SIM_SEED` | (없음) | 난수 시드 |
+
+데이터 컨테이너의 최대 저장 크기(`mbs`)는 16,384 bytes 이므로, 건수와 값 개수를 늘릴 때는 저장 크기가 이 한도를 넘지 않도록 합니다.

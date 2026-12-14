@@ -2,7 +2,7 @@ import json
 import socket
 from urllib.parse import urlparse
 from api_util.http_request import http_get, http_post
-from api_util.mqtt_request import subscribing_once
+from api_util.mqtt_request import subscribing_once, subscribing_until_ready
 from api_util.iot_platform_dto.post_cin_dto import M2MPostCinDTO
 
 # 센서 에이전트가 사용하는 oneM2M 리소스 타입: CNT(3), CIN(4), SUB(23)
@@ -44,11 +44,15 @@ def get_iot_platform_sub_nu(url):
 
     return sub_nu
 
+def get_notification_topic(nu):
+    """구독(SUB)의 nu(mqtt://{host}/{topic}?ct=json)에서 알림 토픽 식별자를 꺼낸다."""
+    path_segments = urlparse(nu).path.split('/')
+    return next(segment for segment in path_segments if segment)
+
 def sub_iot_platform_cin_con(nu, port): #nu값이 들어감
     print(nu)
     ip = urlparse(nu).hostname
-    path_segments = urlparse(nu).path.split('/')
-    topic = next(segment for segment in path_segments if segment)
+    topic = get_notification_topic(nu)
     print(topic)
     port = int(port)
 
@@ -72,6 +76,20 @@ def wating_sensor_ready(nu, port):
             return True
         else:
             continue
+
+def wait_sensors_ready(mqtt_host, mqtt_port, nu_list, send_commands=None, timeout=None):
+    """센서 상태 알림을 먼저 구독한 뒤 제어 명령을 전송하고, 모든 센서가 ready 상태가 될 때까지 대기한다.
+
+    IoT Platform(Mobius)은 nu 의 호스트와 관계없이 자신에게 설정된 MQTT 브로커로 알림을 발행하므로,
+    브로커 주소는 nu 가 아닌 설정값(mqtt_host, mqtt_port)을 사용한다.
+
+    :param nu_list: 센서별 state 구독(SUB)의 nu 목록
+    :param send_commands: 구독 완료 후 호출할 함수 (센서별 데이터 수집 명령 전송)
+    :param timeout: 대기 한도(초). None 이면 제한 없이 대기
+    :return: (모든 센서 ready 여부, ready 를 알리지 않은 토픽 목록)
+    """
+    topics = [get_notification_topic(nu) for nu in nu_list]
+    return subscribing_until_ready(mqtt_host, int(mqtt_port), topics, on_subscribed=send_commands, timeout=timeout)
 
 def all_cnt_get_uri(path, lbl):
     all_uri = http_get(path, iotPlatform = True)
