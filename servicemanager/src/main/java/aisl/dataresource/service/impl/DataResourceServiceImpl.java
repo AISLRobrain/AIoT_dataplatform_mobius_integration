@@ -2,7 +2,9 @@ package aisl.ksensor.servicemanager.dataresource.service.impl;
 
 import aisl.ksensor.servicemanager.common.code.ServiceManagerCode;
 import aisl.ksensor.servicemanager.common.code.ServiceManagerCode.DataResourceCode;
+import aisl.ksensor.servicemanager.common.code.ServiceManagerCode.ErrorCode;
 import aisl.ksensor.servicemanager.common.data.dto.ParameterRange;
+import aisl.ksensor.servicemanager.common.exception.HttpException;
 import aisl.ksensor.servicemanager.common.transfer.http.service.HttpRequest;
 import aisl.ksensor.servicemanager.dataresource.data.dto.*;
 import aisl.ksensor.servicemanager.dataresource.service.DataResourceService;
@@ -12,6 +14,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
@@ -34,6 +38,9 @@ public class DataResourceServiceImpl implements DataResourceService {
 
     @Value("${url.iotdatahub.http}")
     private String IOTDATAHUBDATAMODELURL;
+
+    @Value("${iotplatform.ae.poa:}")
+    private String IOTPLATFORMAEPOA;
 
     @Autowired
     private HttpRequest httpRequest;
@@ -146,7 +153,9 @@ public class DataResourceServiceImpl implements DataResourceService {
                 ae.setApi("");
                 ae.setLbl(Collections.singletonList(resourceName));
                 ae.setRr(true);
-                ae.setPoa(Arrays.asList("http://203.250.148.120:9727"));
+                ae.setPoa(IOTPLATFORMAEPOA == null || IOTPLATFORMAEPOA.isBlank()
+                        ? Collections.emptyList()
+                        : Arrays.asList(IOTPLATFORMAEPOA.trim().split("\\s*,\\s*")));
                 IoTPlatformAEDTO aeDTO = new IoTPlatformAEDTO();
                 aeDTO.setM2mAe(ae);
                 resourceDTO = aeDTO;
@@ -203,8 +212,22 @@ public class DataResourceServiceImpl implements DataResourceService {
         headers.put("X-M2M-Origin", DataResourceCode.X_M2M_ORIGIN_HEADERVALUE.getCode());
         headers.put("Content-Type", DataResourceCode.CONTENT_TYPE_HEADERVALUE.getCode() + ty);
 
-        return httpRequest.httpPostRequest(iotPlatformURL.toString(), ioTPlatformBody, headers)
-                .thenReturn(previousPath + '/' + resourceName);
+        String resourcePath = previousPath + '/' + resourceName;
+
+        return httpRequest.httpExchangeRequest(HttpMethod.POST, iotPlatformURL.toString(), ioTPlatformBody, headers)
+                .flatMap(response -> {
+                    if (response.isSuccessful()) {
+                        return Mono.just(resourcePath);
+                    }
+                    // 이미 존재하는 리소스(409 Conflict)는 그대로 재사용하여 재등록 및 중단된 프로비저닝의 재실행을 허용한다.
+                    if (response.getStatusCode() == HttpStatus.CONFLICT.value()) {
+                        log.info("IoT Platform resource already exists. Reuse: {}", resourcePath);
+                        return Mono.just(resourcePath);
+                    }
+                    log.error("IoT Platform resource creation failed ({}): {} {}", response.getStatusCode(), resourcePath, response.getBody());
+                    return Mono.error(new HttpException(ErrorCode.HTTP_POST_CLIENT_ERROR,
+                            "IoT Platform resource creation failed (" + response.getStatusCode() + "): " + resourcePath));
+                });
     }
 
     public HashMap<String, List<String>> servicingDataResource(String serviceId,

@@ -9,6 +9,7 @@ import aisl.ksensor.servicemanager.common.engine.service.EngineService;
 import aisl.ksensor.servicemanager.component.data.dto.PropagationSetupRequestDTO;
 import aisl.ksensor.servicemanager.component.service.ProvisioningService;
 import aisl.ksensor.servicemanager.dataresource.service.DataResourceService;
+import aisl.ksensor.servicemanager.dataresource.service.IoTPlatformService;
 import aisl.ksensor.servicemanager.parameterbroker.service.ManagementBrokerService;
 import aisl.ksensor.servicemanager.servicemgmt.data.dao.ModelDAO;
 import aisl.ksensor.servicemanager.servicemgmt.data.dao.OptimizationDAO;
@@ -23,6 +24,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 import java.net.MalformedURLException;
 import java.util.ArrayList;
@@ -54,6 +56,9 @@ public class ManagementServiceImpl implements ManagementService {
 
     @Autowired
     private EngineService engineService;
+
+    @Autowired
+    private IoTPlatformService ioTPlatformService;
 
 
     public Mono<Void> setupService(ServiceSetupRequestDTO serviceRequestDTO) throws MalformedURLException, JsonProcessingException {
@@ -244,8 +249,43 @@ public class ManagementServiceImpl implements ManagementService {
 
 
 
-    public void deleteService(Long serviceId) {
-        return;
+    public boolean existsService(String serviceId) {
+        return modelDAO.findModelByModelName(serviceId) != null;
+    }
+
+    public Mono<ServiceReleaseResultDTO> deleteService(String serviceId) {
+
+        ServiceReleaseResultDTO releaseResultDTO = new ServiceReleaseResultDTO();
+        releaseResultDTO.setServiceId(serviceId);
+
+        // IoT 플랫폼 리소스를 먼저 회수한 뒤 메타데이터를 삭제한다.
+        // (IoT 플랫폼 회수에 실패하면 메타데이터를 남겨 두어 다시 시도할 수 있게 한다)
+        return ioTPlatformService.deleteServiceResource(serviceId)
+                .doOnNext(resourceStatus -> {
+                    releaseResultDTO.setIoTPlatformResourceDeleted(true);
+                    releaseResultDTO.setReleasedSensorCount(resourceStatus.getSummary().getSensorCount());
+                    releaseResultDTO.setReleasedTrainDataCount(resourceStatus.getSummary().getTrainDataCount());
+                    releaseResultDTO.setReleasedTestDataCount(resourceStatus.getSummary().getTestDataCount());
+                })
+                .then(Mono.fromCallable(() -> {
+                    releaseResultDTO.setMetadataDeleted(deleteServiceMetadata(serviceId));
+                    log.info("service release result is {}", releaseResultDTO);
+                    return releaseResultDTO;
+                }).subscribeOn(Schedulers.boundedElastic()));
+    }
+
+    private boolean deleteServiceMetadata(String serviceId) throws Exception {
+
+        Model model = modelDAO.findModelByModelName(serviceId);
+
+        optimizationDAO.deleteOptimizationsByServiceId(serviceId);
+
+        if (model == null) {
+            return false;
+        }
+
+        modelDAO.deleteModel(model.getModelId());
+        return true;
     }
 
 

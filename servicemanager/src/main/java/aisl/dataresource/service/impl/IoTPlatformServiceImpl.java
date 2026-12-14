@@ -2,6 +2,7 @@ package aisl.ksensor.servicemanager.dataresource.service.impl;
 
 import aisl.ksensor.servicemanager.common.code.ServiceManagerCode.DataResourceCode;
 import aisl.ksensor.servicemanager.common.code.ServiceManagerCode.ErrorCode;
+import aisl.ksensor.servicemanager.common.exception.HttpException;
 import aisl.ksensor.servicemanager.common.exception.IoTPlatformException;
 import aisl.ksensor.servicemanager.common.transfer.http.data.dto.HttpResponseDTO;
 import aisl.ksensor.servicemanager.common.transfer.http.service.HttpRequest;
@@ -111,6 +112,33 @@ public class IoTPlatformServiceImpl implements IoTPlatformService {
                             });
                 })
                 .flatMap(this::fillLatestControlMessages);
+    }
+
+    public Mono<ServiceResourceStatusDTO> deleteServiceResource(String serviceId) {
+        return retrieveServiceResourceStatus(serviceId)
+                .onErrorResume(IoTPlatformException.class, e -> {
+                    if (ErrorCode.NOT_EXIST_ENTITY.getCode().equals(e.getErrorCode())) {
+                        log.info("Service resource(AE) does not exist. Nothing to delete: {}", serviceId);
+                        return Mono.empty();
+                    }
+                    return Mono.error(e);
+                })
+                .flatMap(statusDTO -> {
+                    // AE 삭제 권한은 생성자(AE 자신)에게 있으므로 AE-ID 를 Origin 으로 사용한다.
+                    Map<String, String> headers = createRetrieveHeaders();
+                    headers.put("X-M2M-Origin", statusDTO.getAeId());
+
+                    return requestIoTPlatform(HttpMethod.DELETE, IOTPLATFORMCSEBASEURL + statusDTO.getPath(), headers)
+                            .flatMap(response -> {
+                                if (!response.isSuccessful() && response.getStatusCode() != 404) {
+                                    return Mono.error(new IoTPlatformException(ErrorCode.IOTPLATFORM_REQUEST_ERROR,
+                                            "IoT Platform resource deletion failed (" + response.getStatusCode() + "): " + response.getBody()));
+                                }
+                                log.info("Service resource(AE) is deleted: {} (sensors={})",
+                                        statusDTO.getPath(), statusDTO.getSummary().getSensorCount());
+                                return Mono.just(statusDTO);
+                            });
+                });
     }
 
     /**
@@ -233,7 +261,7 @@ public class IoTPlatformServiceImpl implements IoTPlatformService {
      * 리소스 단건 조회
      */
     private Mono<JsonNode> retrieveResource(String resourcePath) {
-        return httpRequest.httpExchangeRequest(HttpMethod.GET, IOTPLATFORMCSEBASEURL + resourcePath, null, createRetrieveHeaders())
+        return requestIoTPlatform(HttpMethod.GET, IOTPLATFORMCSEBASEURL + resourcePath, createRetrieveHeaders())
                 .flatMap(response -> toJson(response, resourcePath));
     }
 
@@ -252,7 +280,7 @@ public class IoTPlatformServiceImpl implements IoTPlatformService {
         String url = IOTPLATFORMCSEBASEURL + resourcePath
                 + "?rcn=4&ty=" + resourceType + "&lim=" + DISCOVERYLIMIT + "&ofst=" + offset;
 
-        return httpRequest.httpExchangeRequest(HttpMethod.GET, url, null, createRetrieveHeaders())
+        return requestIoTPlatform(HttpMethod.GET, url, createRetrieveHeaders())
                 .flatMap(response -> toJson(response, resourcePath)
                         .flatMap(body -> {
                             JsonNode page = body.path("m2m:rsp").path(resourceKey);
@@ -265,6 +293,15 @@ public class IoTPlatformServiceImpl implements IoTPlatformService {
                             return retrieveChildResourcePage(resourcePath, resourceType, resourceKey,
                                     Integer.parseInt(nextOffset.trim()), resources);
                         }));
+    }
+
+    /**
+     * IoT 플랫폼 요청. 연결 실패 등 전송 오류는 IoTPlatformException 으로 변환한다.
+     */
+    private Mono<HttpResponseDTO> requestIoTPlatform(HttpMethod method, String url, Map<String, String> headers) {
+        return httpRequest.httpExchangeRequest(method, url, null, headers)
+                .onErrorMap(HttpException.class, e -> new IoTPlatformException(ErrorCode.IOTPLATFORM_REQUEST_ERROR,
+                        "IoT Platform is not reachable: " + e.getMessage(), e));
     }
 
     private Mono<JsonNode> toJson(HttpResponseDTO response, String resourcePath) {
@@ -293,7 +330,7 @@ public class IoTPlatformServiceImpl implements IoTPlatformService {
     /**
      * 리소스 이름이 URL 경로의 한 마디로 안전한지 확인한다.
      */
-    private boolean isValidResourceName(String resourceName) {
+    public boolean isValidResourceName(String resourceName) {
         return resourceName != null && resourceName.matches("[A-Za-z0-9._~-]{1,200}");
     }
 

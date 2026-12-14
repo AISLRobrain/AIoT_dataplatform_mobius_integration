@@ -38,6 +38,7 @@ AIoT 데이터 플랫폼은 AI 모델 학습에 쓸 센서 데이터를 oneM2M �
 - Data Hub 없이 Mobius 만으로 동작하는 로컬 연동 프로파일
 - Mobius·MQTT 브로커 연동 상태 점검 API
 - 리소스 탐색(Discovery) 기반 센서별 학습·평가 데이터 수집 현황 조회 API
+- 서비스 해제 시 Mobius 리소스 회수, 중복 등록 방지, 기존 리소스 재사용
 
 ---
 
@@ -51,6 +52,8 @@ Mobius 연동 버전은 같은 파이프라인을 Mobius 오픈소스와 함께 
 | 실행 환경 | 외부에 미리 구축된 Mobius·Data Hub 서버 주소에 의존 | KETI Mobius 오픈소스를 포함한 전체 환경을 Docker Compose 로 일괄 실행, Data Hub 없이도 동작 |
 | 연동 상태 확인 | 요청 실패 후 로그로 확인 | `GET /iotplatform/status` 로 Mobius·MQTT 브로커 상태(UP/DEGRADED/DOWN) 점검 |
 | 수집 현황 확인 | Mobius 리소스를 직접 조회 | `GET /iotplatform/resources/{serviceId}` 로 센서별 학습·평가 데이터 건수와 센서 상태 조회 |
+| 서비스 해제 | 미지원 (Mobius 리소스가 남음) | `DELETE /setup/{serviceId}` 로 Mobius 리소스와 메타데이터 회수 |
+| 중복·재등록 | 같은 이름의 리소스가 있으면 등록 실패 | 중복 서비스 ID 차단(409), 이미 있는 리소스를 재사용하여 중단된 등록 복구 |
 
 ---
 
@@ -105,6 +108,7 @@ Mobius (CSEBase)
 | 통합 실행 환경 | `deploy/docker-compose.yml` | KETI Mobius 오픈소스, MQTT 브로커, Kafka, PostgreSQL, Redis, Service Manager 일괄 실행 |
 | 연동 상태 점검 | `GET /iotplatform/status` | CSEBase 조회, 지원 리소스 타입, MQTT 브로커 접속 여부 점검 |
 | 수집 현황 조회 | `GET /iotplatform/resources/{serviceId}` | 리소스 탐색 기반 센서별 학습·평가 데이터 건수 및 센서 상태 조회 |
+| 리소스 수명주기 관리 | `POST /setup`, `DELETE /setup/{serviceId}` | 중복 등록 방지, 기존 리소스 재사용, 서비스 해제 시 리소스 회수 |
 
 ---
 
@@ -154,10 +158,19 @@ http://localhost:9090/api-docs
 
 **Response**: 200 OK
 
+| HTTP 응답 | 의미 |
+|-----------|------|
+| 200 | 등록 요청 접수 |
+| 400 | 서비스 ID 형식 오류 (영문, 숫자, `.`, `_`, `~`, `-` 만 사용 가능) |
+| 409 | 이미 등록된 서비스 ID |
+
 생성되는 리소스:
 - IoT Platform에 AE, Container, Subscription 리소스 생성
 - Data Hub에 Dataset 및 DataFlow 생성
 - PostgreSQL에 서비스 메타데이터 저장
+
+IoT Platform에 같은 이름의 리소스가 이미 있으면(409 Conflict) 해당 리소스를 재사용하고 나머지 리소스만 생성합니다.
+따라서 프로비저닝이 중간에 중단되었거나 서비스 메타데이터만 유실된 경우에도 같은 요청으로 다시 등록할 수 있습니다.
 
 #### 2. 엔진 실행
 
@@ -333,6 +346,40 @@ IoT 플랫폼(Mobius)에서 서비스(AE) 하위 리소스를 탐색하여 센�
 | 404 | IoT 플랫폼에 해당 서비스 리소스(AE)가 없음 |
 | 502 | IoT 플랫폼 요청 실패 |
 
+#### 6. 서비스 해제 및 리소스 회수
+
+**DELETE** `/setup/{serviceId}`
+
+서비스 등록 시 생성한 리소스를 회수합니다.
+
+1. IoT 플랫폼(Mobius)에서 서비스 AE를 삭제합니다. 하위 리소스(Container, ContentInstance, Subscription)가 함께 삭제됩니다.
+   AE 삭제 권한은 AE 자신에게 있으므로, AE 조회로 얻은 AE-ID(`aei`)를 `X-M2M-Origin`으로 사용합니다.
+2. Service Manager의 서비스 메타데이터와 최적화 이력을 삭제합니다.
+
+IoT 플랫폼 리소스 회수에 실패하면 메타데이터를 삭제하지 않으므로 같은 요청으로 다시 시도할 수 있습니다.
+
+**Path Parameters**:
+- `serviceId`: 서비스 ID
+
+**Response**:
+```json
+{
+  "serviceId": "parking_service_01",
+  "ioTPlatformResourceDeleted": true,
+  "metadataDeleted": true,
+  "releasedSensorCount": 2,
+  "releasedTrainDataCount": 16,
+  "releasedTestDataCount": 4
+}
+```
+
+| HTTP 응답 | 의미 |
+|-----------|------|
+| 200 | 회수 완료 (IoT 플랫폼 리소스 또는 메타데이터 중 하나 이상 삭제) |
+| 400 | 서비스 ID 형식 오류 |
+| 404 | IoT 플랫폼 리소스와 메타데이터가 모두 없음 |
+| 502 | IoT 플랫폼 요청 실패 (메타데이터 유지) |
+
 ---
 
 ## 주요 기능
@@ -358,6 +405,8 @@ IoT 플랫폼(Mobius)에서 서비스(AE) 하위 리소스를 탐색하여 센�
    - 서비스 메타데이터
    - 센서 파라미터 범위
    - 최적화 설정
+
+서비스가 더 이상 필요하지 않으면 `DELETE /setup/{serviceId}`로 IoT Platform 리소스와 메타데이터를 회수합니다.
 
 ### 2. 센서 데이터 수집
 
@@ -653,6 +702,8 @@ spring.data.redis.port=6379
 url.iotplatform.http=http://203.250.148.120:20519
 url.iotplatform.mqtt=mqtt://203.250.148.120
 iotplatform.mqtt.port=20516
+# 서비스 AE의 poa (쉼표로 구분, 비워 두면 설정하지 않음)
+iotplatform.ae.poa=http://203.250.148.120:9727
 
 # Data Hub URL
 url.iotdatahub.http=http://203.250.148.119:20517
@@ -910,12 +961,13 @@ python3 main.py
 
 ## 버전
 
-현재 버전은 **v0.4** 입니다.
+현재 버전은 **v0.71** 입니다.
 
 | 버전 | 주요 내용 |
 |------|------|
 | v0.1 | KETI Mobius 통합 실행 환경(Docker Compose)과 Mobius 연동 상태 점검 API |
 | v0.4 | Mobius 리소스 탐색(Discovery) 기반 센서별 학습·평가 데이터 수집 현황 조회 API |
+| v0.71 | 서비스 해제 시 Mobius 리소스 회수, 중복 등록 방지, 기존 리소스 재사용 |
 
 ---
 

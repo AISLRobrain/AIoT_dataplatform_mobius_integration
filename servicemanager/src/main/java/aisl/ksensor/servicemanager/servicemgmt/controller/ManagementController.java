@@ -1,9 +1,12 @@
 package aisl.ksensor.servicemanager.servicemgmt.controller;
 
 import aisl.ksensor.servicemanager.dataresource.data.dto.DatasetDTO;
+import aisl.ksensor.servicemanager.common.exception.IoTPlatformException;
 import aisl.ksensor.servicemanager.dataresource.service.DataResourceService;
+import aisl.ksensor.servicemanager.dataresource.service.IoTPlatformService;
 import aisl.ksensor.servicemanager.servicemgmt.data.dto.EAIEngineRunRequestDTO;
 import aisl.ksensor.servicemanager.common.data.dto.OptimizationParameters;
+import aisl.ksensor.servicemanager.servicemgmt.data.dto.ServiceReleaseResultDTO;
 import aisl.ksensor.servicemanager.servicemgmt.data.dto.ServiceSetupRequestDTO;
 import aisl.ksensor.servicemanager.servicemgmt.service.ManagementService;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -13,7 +16,11 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
+import reactor.core.publisher.Mono;
 
 @Tag(name = "최적화 서비스", description = "최적화 서비스 관련 API")
 @RestController
@@ -29,6 +36,9 @@ public class ManagementController {
 
     @Autowired
     DataResourceService dataResourceService;
+
+    @Autowired
+    IoTPlatformService ioTPlatformService;
 
     /**
      * create dataModel
@@ -46,12 +56,15 @@ public class ManagementController {
 
         // 1. Validation
         // TODO: Essential Value Check
+        String retrieveServiceId = serviceRequestDTO.getServiceId();
+        if (!ioTPlatformService.isValidResourceName(retrieveServiceId)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid Service ID");
+        }
 
         // 2. Duplicate Check
-        String retrieveServiceId = serviceRequestDTO.getServiceId();
-//        if (retrieveServiceId != null) {
-//            throw new Exception("Duplicate Service ID");
-//        }
+        if (managementService.existsService(retrieveServiceId)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Duplicate Service ID");
+        }
 
         managementService.setupService(serviceRequestDTO).subscribe();
     }
@@ -85,6 +98,31 @@ public class ManagementController {
         log.info("Update Parameter Request {}", optimizationDTO);
 
         managementService.updateOptimizationParameters(optimizationDTO);
+    }
+
+    /**
+     * release service
+     * @param serviceId service id
+     * @return 200 / 400 (invalid service id) / 404 (not exist) / 502 (IoT Platform error)
+     */
+    @Operation(summary = "서비스 해제 및 리소스 회수", description = "IoT 플랫폼(Mobius)의 서비스 리소스와 서비스 메타데이터를 삭제하는 메서드")
+    @DeleteMapping("/setup/{serviceId}")
+    public Mono<ResponseEntity<ServiceReleaseResultDTO>> releaseService(@PathVariable("serviceId") String serviceId) {
+
+        log.info("ReleaseService Request serviceId: '{}'", serviceId);
+
+        if (!ioTPlatformService.isValidResourceName(serviceId)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid Service ID");
+        }
+
+        return managementService.deleteService(serviceId)
+                .map(releaseResult -> {
+                    if (!releaseResult.isIoTPlatformResourceDeleted() && !releaseResult.isMetadataDeleted()) {
+                        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(releaseResult);
+                    }
+                    return ResponseEntity.ok(releaseResult);
+                })
+                .onErrorMap(IoTPlatformException.class, e -> new ResponseStatusException(HttpStatus.BAD_GATEWAY, e.getMessage(), e));
     }
 
     @PostMapping("/testapi")
