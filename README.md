@@ -37,6 +37,7 @@ AIoT 데이터 플랫폼은 AI 모델 학습에 쓸 센서 데이터를 oneM2M �
 - KETI Mobius, MQTT 브로커, Kafka, PostgreSQL, Redis 를 Docker Compose 로 일괄 실행
 - Data Hub 없이 Mobius 만으로 동작하는 로컬 연동 프로파일
 - Mobius·MQTT 브로커 연동 상태 점검 API
+- 리소스 탐색(Discovery) 기반 센서별 학습·평가 데이터 수집 현황 조회 API
 
 ---
 
@@ -49,6 +50,7 @@ Mobius 연동 버전은 같은 파이프라인을 Mobius 오픈소스와 함께 
 |------|------|------|
 | 실행 환경 | 외부에 미리 구축된 Mobius·Data Hub 서버 주소에 의존 | KETI Mobius 오픈소스를 포함한 전체 환경을 Docker Compose 로 일괄 실행, Data Hub 없이도 동작 |
 | 연동 상태 확인 | 요청 실패 후 로그로 확인 | `GET /iotplatform/status` 로 Mobius·MQTT 브로커 상태(UP/DEGRADED/DOWN) 점검 |
+| 수집 현황 확인 | Mobius 리소스를 직접 조회 | `GET /iotplatform/resources/{serviceId}` 로 센서별 학습·평가 데이터 건수와 센서 상태 조회 |
 
 ---
 
@@ -102,6 +104,7 @@ Mobius (CSEBase)
 |------|------|------|
 | 통합 실행 환경 | `deploy/docker-compose.yml` | KETI Mobius 오픈소스, MQTT 브로커, Kafka, PostgreSQL, Redis, Service Manager 일괄 실행 |
 | 연동 상태 점검 | `GET /iotplatform/status` | CSEBase 조회, 지원 리소스 타입, MQTT 브로커 접속 여부 점검 |
+| 수집 현황 조회 | `GET /iotplatform/resources/{serviceId}` | 리소스 탐색 기반 센서별 학습·평가 데이터 건수 및 센서 상태 조회 |
 
 ---
 
@@ -249,6 +252,86 @@ Service Zone Sensor도 기동 시 같은 항목(CSEBase 조회, MQTT 브로커 �
 ```
 INFO - IoT Platform status: {'http': True, 'mqtt': True, 'cse': {'rn': 'Mobius', 'csi': '/Mobius2', 'srv': ['1', '2', '2a']}, 'unsupported_resource_types': []}
 ```
+
+#### 5. 서비스 리소스 및 학습 데이터 수집 현황 조회
+
+**GET** `/iotplatform/resources/{serviceId}`
+
+IoT 플랫폼(Mobius)에서 서비스(AE) 하위 리소스를 탐색하여 센서별 학습 데이터 수집 현황을 조회합니다.
+
+- 서비스 하위의 Container, Subscription을 리소스 탐색(`rcn=4`, 리소스 타입 필터)으로 조회하여 센서별 트리로 구성합니다.
+  탐색 결과가 한 번에 내려오지 않으면 다음 오프셋부터 이어서 조회합니다 (`iotplatform.discovery.limit`).
+- `train`/`test`: 파라미터 조합(최적화 반복)별 데이터 건수(`cni`), 저장 크기(`cbs`), 최대 저장 크기(`mbs`)
+- `target`/`state`: 누적 메시지 건수, 가장 최근 제어 명령·센서 상태, 알림 전달 주소(`nu`)
+
+**Path Parameters**:
+- `serviceId`: 서비스 ID (AE 리소스 이름)
+
+**Response** (예시):
+```json
+{
+  "serviceId": "parking_service_01",
+  "path": "/Mobius/parking_service_01",
+  "aeId": "S202612140730574760001k000",
+  "createdAt": "2026-12-14T07:30:57Z",
+  "checkedAt": "2026-12-14T16:43:42.512",
+  "summary": {
+    "sensorCount": 1,
+    "trainDataCount": 3,
+    "testDataCount": 1,
+    "dataBytes": 48
+  },
+  "sensors": [
+    {
+      "sensorId": "sensor_01",
+      "path": "/Mobius/parking_service_01/sensor_01",
+      "train": {
+        "path": "/Mobius/parking_service_01/sensor_01/train",
+        "dataCount": 3,
+        "dataBytes": 39,
+        "parameterSets": [
+          {
+            "parameterId": "986fc495",
+            "path": "/Mobius/parking_service_01/sensor_01/train/986fc495",
+            "dataCount": 3,
+            "dataBytes": 39,
+            "maxBytes": 16384,
+            "createdAt": "2026-12-14T07:32:26Z"
+          }
+        ]
+      },
+      "test": { "path": "...", "dataCount": 1, "dataBytes": 9, "parameterSets": [ ... ] },
+      "target": {
+        "path": "/Mobius/parking_service_01/sensor_01/target",
+        "messageCount": 1,
+        "latestValue": { "trainDataPath": "...", "testDataPath": "...", "sensorParam": { "frequency": 10 } },
+        "latestAt": "2026-12-14T07:33:42Z",
+        "subscriptions": [
+          {
+            "name": "parking_service_01sensor_01",
+            "path": "/Mobius/parking_service_01/sensor_01/target/parking_service_01sensor_01",
+            "notificationUri": ["mqtt://localhost/parking_service_01sensor_01?ct=json"]
+          }
+        ]
+      },
+      "state": {
+        "path": "/Mobius/parking_service_01/sensor_01/state",
+        "messageCount": 1,
+        "latestValue": "ready",
+        "latestAt": "2026-12-14T07:42:26Z",
+        "subscriptions": [ ... ]
+      }
+    }
+  ]
+}
+```
+
+| HTTP 응답 | 의미 |
+|-----------|------|
+| 200 | 조회 성공 |
+| 400 | 서비스 ID 형식 오류 |
+| 404 | IoT 플랫폼에 해당 서비스 리소스(AE)가 없음 |
+| 502 | IoT 플랫폼 요청 실패 |
 
 ---
 
@@ -827,11 +910,12 @@ python3 main.py
 
 ## 버전
 
-현재 버전은 **v0.1** 입니다.
+현재 버전은 **v0.4** 입니다.
 
 | 버전 | 주요 내용 |
 |------|------|
 | v0.1 | KETI Mobius 통합 실행 환경(Docker Compose)과 Mobius 연동 상태 점검 API |
+| v0.4 | Mobius 리소스 탐색(Discovery) 기반 센서별 학습·평가 데이터 수집 현황 조회 API |
 
 ---
 

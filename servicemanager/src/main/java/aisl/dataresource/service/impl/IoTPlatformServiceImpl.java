@@ -1,9 +1,12 @@
 package aisl.ksensor.servicemanager.dataresource.service.impl;
 
 import aisl.ksensor.servicemanager.common.code.ServiceManagerCode.DataResourceCode;
+import aisl.ksensor.servicemanager.common.code.ServiceManagerCode.ErrorCode;
+import aisl.ksensor.servicemanager.common.exception.IoTPlatformException;
 import aisl.ksensor.servicemanager.common.transfer.http.data.dto.HttpResponseDTO;
 import aisl.ksensor.servicemanager.common.transfer.http.service.HttpRequest;
 import aisl.ksensor.servicemanager.dataresource.data.dto.IoTPlatformStatusDTO;
+import aisl.ksensor.servicemanager.dataresource.data.dto.ServiceResourceStatusDTO;
 import aisl.ksensor.servicemanager.dataresource.service.IoTPlatformService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -12,6 +15,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpMethod;
 import org.springframework.stereotype.Service;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
@@ -20,6 +24,8 @@ import java.net.Socket;
 import java.net.URI;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -32,6 +38,12 @@ public class IoTPlatformServiceImpl implements IoTPlatformService {
     /** 본 플랫폼이 IoT 플랫폼에 생성하는 리소스 타입: AE(2), CNT(3), CIN(4), SUB(23) */
     private static final List<Integer> REQUIRED_RESOURCE_TYPES = List.of(2, 3, 4, 23);
 
+    private static final int RESOURCE_TYPE_CNT = 3;
+    private static final int RESOURCE_TYPE_SUB = 23;
+
+    /** oneM2M 시각 표기 (UTC) */
+    private static final DateTimeFormatter M2M_TIME_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss");
+
     @Value("${url.iotplatform.http}")
     private String IOTPLATFORMCSEBASEURL;
 
@@ -43,6 +55,9 @@ public class IoTPlatformServiceImpl implements IoTPlatformService {
 
     @Value("${iotplatform.status.timeout:5000}")
     private int STATUSTIMEOUT;
+
+    @Value("${iotplatform.discovery.limit:1000}")
+    private int DISCOVERYLIMIT;
 
     @Autowired
     private HttpRequest httpRequest;
@@ -64,6 +79,233 @@ public class IoTPlatformServiceImpl implements IoTPlatformService {
                             statusDTO.getStatus(), httpStatus.isReachable(), mqttStatus.isReachable());
                     return statusDTO;
                 });
+    }
+
+    public Mono<ServiceResourceStatusDTO> retrieveServiceResourceStatus(String serviceId) {
+        if (!isValidResourceName(serviceId)) {
+            return Mono.error(new IoTPlatformException(ErrorCode.INVALID_PARAMETER, "Invalid service id: " + serviceId));
+        }
+
+        String aePath = DataResourceCode.IOTPLATFORM_CSEBASE_ENDPOINT.getCode() + "/" + serviceId;
+
+        return retrieveResource(aePath)
+                .flatMap(aeResponse -> {
+                    JsonNode ae = aeResponse.path("m2m:ae");
+                    if (ae.isMissingNode()) {
+                        return Mono.error(new IoTPlatformException(ErrorCode.NOT_EXIST_ENTITY, "Service resource(AE) does not exist: " + aePath));
+                    }
+
+                    ServiceResourceStatusDTO statusDTO = new ServiceResourceStatusDTO();
+                    statusDTO.setServiceId(serviceId);
+                    statusDTO.setPath(aePath);
+                    statusDTO.setAeId(ae.path("aei").asText(null));
+                    statusDTO.setCreatedAt(toIsoTime(ae.path("ct").asText(null)));
+                    statusDTO.setCheckedAt(LocalDateTime.now());
+
+                    return Mono.zip(
+                                    retrieveChildResources(aePath, RESOURCE_TYPE_CNT, "m2m:cnt"),
+                                    retrieveChildResources(aePath, RESOURCE_TYPE_SUB, "m2m:sub"))
+                            .map(children -> {
+                                buildSensorResources(statusDTO, ae.path("ri").asText(), children.getT1(), children.getT2());
+                                return statusDTO;
+                            });
+                })
+                .flatMap(this::fillLatestControlMessages);
+    }
+
+    /**
+     * 탐색 결과(컨테이너, 구독)를 부모 리소스 ID(pi) 기준으로 묶어 센서별 리소스 트리를 구성한다.
+     */
+    private void buildSensorResources(ServiceResourceStatusDTO statusDTO, String aeResourceId,
+                                      List<JsonNode> containers, List<JsonNode> subscriptions) {
+        Map<String, List<JsonNode>> containersByParent = groupByParent(containers);
+        Map<String, List<JsonNode>> subscriptionsByParent = groupByParent(subscriptions);
+
+        ServiceResourceStatusDTO.Summary summary = new ServiceResourceStatusDTO.Summary();
+
+        for (JsonNode sensorNode : containersByParent.getOrDefault(aeResourceId, List.of())) {
+            ServiceResourceStatusDTO.SensorResource sensor = new ServiceResourceStatusDTO.SensorResource();
+            String sensorPath = statusDTO.getPath() + "/" + sensorNode.path("rn").asText();
+            sensor.setSensorId(sensorNode.path("rn").asText());
+            sensor.setPath(sensorPath);
+
+            for (JsonNode child : containersByParent.getOrDefault(sensorNode.path("ri").asText(), List.of())) {
+                String childName = child.path("rn").asText();
+                String childPath = sensorPath + "/" + childName;
+
+                if (DataResourceCode.TRAINCNT.getCode().equals(childName)) {
+                    sensor.setTrain(buildDataContainer(child, childPath, containersByParent));
+                } else if (DataResourceCode.TESTCNT.getCode().equals(childName)) {
+                    sensor.setTest(buildDataContainer(child, childPath, containersByParent));
+                } else if (DataResourceCode.TARGETCNT.getCode().equals(childName)) {
+                    sensor.setTarget(buildControlContainer(child, childPath, subscriptionsByParent));
+                } else if (DataResourceCode.STATECNT.getCode().equals(childName)) {
+                    sensor.setState(buildControlContainer(child, childPath, subscriptionsByParent));
+                }
+            }
+
+            if (sensor.getTrain() != null) {
+                summary.setTrainDataCount(summary.getTrainDataCount() + sensor.getTrain().getDataCount());
+                summary.setDataBytes(summary.getDataBytes() + sensor.getTrain().getDataBytes());
+            }
+            if (sensor.getTest() != null) {
+                summary.setTestDataCount(summary.getTestDataCount() + sensor.getTest().getDataCount());
+                summary.setDataBytes(summary.getDataBytes() + sensor.getTest().getDataBytes());
+            }
+
+            statusDTO.getSensors().add(sensor);
+        }
+
+        summary.setSensorCount(statusDTO.getSensors().size());
+        statusDTO.setSummary(summary);
+    }
+
+    private ServiceResourceStatusDTO.DataContainer buildDataContainer(JsonNode container, String containerPath,
+                                                                      Map<String, List<JsonNode>> containersByParent) {
+        ServiceResourceStatusDTO.DataContainer dataContainer = new ServiceResourceStatusDTO.DataContainer();
+        dataContainer.setPath(containerPath);
+        dataContainer.setDataCount(container.path("cni").asLong());
+        dataContainer.setDataBytes(container.path("cbs").asLong());
+
+        for (JsonNode parameterNode : containersByParent.getOrDefault(container.path("ri").asText(), List.of())) {
+            ServiceResourceStatusDTO.ParameterSet parameterSet = new ServiceResourceStatusDTO.ParameterSet();
+            parameterSet.setParameterId(parameterNode.path("rn").asText());
+            parameterSet.setPath(containerPath + "/" + parameterNode.path("rn").asText());
+            parameterSet.setDataCount(parameterNode.path("cni").asLong());
+            parameterSet.setDataBytes(parameterNode.path("cbs").asLong());
+            parameterSet.setMaxBytes(parameterNode.path("mbs").asLong());
+            parameterSet.setCreatedAt(toIsoTime(parameterNode.path("ct").asText(null)));
+
+            dataContainer.getParameterSets().add(parameterSet);
+            dataContainer.setDataCount(dataContainer.getDataCount() + parameterSet.getDataCount());
+            dataContainer.setDataBytes(dataContainer.getDataBytes() + parameterSet.getDataBytes());
+        }
+
+        return dataContainer;
+    }
+
+    private ServiceResourceStatusDTO.ControlContainer buildControlContainer(JsonNode container, String containerPath,
+                                                                            Map<String, List<JsonNode>> subscriptionsByParent) {
+        ServiceResourceStatusDTO.ControlContainer controlContainer = new ServiceResourceStatusDTO.ControlContainer();
+        controlContainer.setPath(containerPath);
+        controlContainer.setMessageCount(container.path("cni").asLong());
+
+        for (JsonNode subscriptionNode : subscriptionsByParent.getOrDefault(container.path("ri").asText(), List.of())) {
+            ServiceResourceStatusDTO.Subscription subscription = new ServiceResourceStatusDTO.Subscription();
+            subscription.setName(subscriptionNode.path("rn").asText());
+            subscription.setPath(containerPath + "/" + subscriptionNode.path("rn").asText());
+            subscriptionNode.path("nu").forEach(nu -> subscription.getNotificationUri().add(nu.asText()));
+            controlContainer.getSubscriptions().add(subscription);
+        }
+
+        return controlContainer;
+    }
+
+    /**
+     * 메시지가 있는 target/state 컨테이너의 최신 contentInstance(la)를 조회하여 최근 제어 명령과 센서 상태를 채운다.
+     */
+    private Mono<ServiceResourceStatusDTO> fillLatestControlMessages(ServiceResourceStatusDTO statusDTO) {
+        List<ServiceResourceStatusDTO.ControlContainer> controlContainers = new ArrayList<>();
+        for (ServiceResourceStatusDTO.SensorResource sensor : statusDTO.getSensors()) {
+            if (sensor.getTarget() != null && sensor.getTarget().getMessageCount() > 0) {
+                controlContainers.add(sensor.getTarget());
+            }
+            if (sensor.getState() != null && sensor.getState().getMessageCount() > 0) {
+                controlContainers.add(sensor.getState());
+            }
+        }
+
+        return Flux.fromIterable(controlContainers)
+                .concatMap(controlContainer -> retrieveResource(controlContainer.getPath() + "/la")
+                        .doOnNext(latest -> {
+                            JsonNode contentInstance = latest.path("m2m:cin");
+                            controlContainer.setLatestValue(objectMapper.convertValue(contentInstance.path("con"), Object.class));
+                            controlContainer.setLatestAt(toIsoTime(contentInstance.path("ct").asText(null)));
+                        })
+                        .onErrorResume(IoTPlatformException.class, e -> {
+                            log.warn("Latest message is not available: {} ({})", controlContainer.getPath(), e.getMessage());
+                            return Mono.empty();
+                        }))
+                .then(Mono.just(statusDTO));
+    }
+
+    /**
+     * 리소스 단건 조회
+     */
+    private Mono<JsonNode> retrieveResource(String resourcePath) {
+        return httpRequest.httpExchangeRequest(HttpMethod.GET, IOTPLATFORMCSEBASEURL + resourcePath, null, createRetrieveHeaders())
+                .flatMap(response -> toJson(response, resourcePath));
+    }
+
+    /**
+     * 하위 리소스 조회 (rcn=4, 지정한 리소스 타입만)
+     * 결과가 잘린 경우(X-M2M-CTS) 다음 오프셋(X-M2M-CTO)부터 이어서 조회한다.
+     */
+    private Mono<List<JsonNode>> retrieveChildResources(String resourcePath, int resourceType, String resourceKey) {
+        List<JsonNode> resources = new ArrayList<>();
+        return retrieveChildResourcePage(resourcePath, resourceType, resourceKey, 0, resources)
+                .thenReturn(resources);
+    }
+
+    private Mono<Void> retrieveChildResourcePage(String resourcePath, int resourceType, String resourceKey,
+                                                 int offset, List<JsonNode> resources) {
+        String url = IOTPLATFORMCSEBASEURL + resourcePath
+                + "?rcn=4&ty=" + resourceType + "&lim=" + DISCOVERYLIMIT + "&ofst=" + offset;
+
+        return httpRequest.httpExchangeRequest(HttpMethod.GET, url, null, createRetrieveHeaders())
+                .flatMap(response -> toJson(response, resourcePath)
+                        .flatMap(body -> {
+                            JsonNode page = body.path("m2m:rsp").path(resourceKey);
+                            page.forEach(resources::add);
+
+                            String nextOffset = response.getHeader("X-M2M-CTO");
+                            if (response.getHeader("X-M2M-CTS") == null || nextOffset == null || page.size() == 0) {
+                                return Mono.<Void>empty();
+                            }
+                            return retrieveChildResourcePage(resourcePath, resourceType, resourceKey,
+                                    Integer.parseInt(nextOffset.trim()), resources);
+                        }));
+    }
+
+    private Mono<JsonNode> toJson(HttpResponseDTO response, String resourcePath) {
+        if (response.getStatusCode() == 404) {
+            return Mono.error(new IoTPlatformException(ErrorCode.NOT_EXIST_ENTITY, "Resource does not exist: " + resourcePath));
+        }
+        if (!response.isSuccessful()) {
+            return Mono.error(new IoTPlatformException(ErrorCode.IOTPLATFORM_REQUEST_ERROR,
+                    "IoT Platform request failed (" + response.getStatusCode() + "): " + response.getBody()));
+        }
+        try {
+            return Mono.just(objectMapper.readTree(response.getBody()));
+        } catch (Exception e) {
+            return Mono.error(new IoTPlatformException(ErrorCode.RESPONSE_MESSAGE_PARSING_ERROR, e));
+        }
+    }
+
+    private Map<String, List<JsonNode>> groupByParent(List<JsonNode> resources) {
+        Map<String, List<JsonNode>> resourcesByParent = new HashMap<>();
+        for (JsonNode resource : resources) {
+            resourcesByParent.computeIfAbsent(resource.path("pi").asText(), key -> new ArrayList<>()).add(resource);
+        }
+        return resourcesByParent;
+    }
+
+    /**
+     * 리소스 이름이 URL 경로의 한 마디로 안전한지 확인한다.
+     */
+    private boolean isValidResourceName(String resourceName) {
+        return resourceName != null && resourceName.matches("[A-Za-z0-9._~-]{1,200}");
+    }
+
+    private String toIsoTime(String m2mTime) {
+        if (m2mTime == null) {
+            return null;
+        }
+        try {
+            return LocalDateTime.parse(m2mTime, M2M_TIME_FORMAT).atOffset(ZoneOffset.UTC).toString();
+        } catch (Exception e) {
+            return m2mTime;
+        }
     }
 
     /**

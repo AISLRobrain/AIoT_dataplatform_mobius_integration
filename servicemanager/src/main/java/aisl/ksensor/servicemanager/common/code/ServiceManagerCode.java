@@ -326,6 +326,7 @@ public class ServiceManagerCode {
         HTTP_POST_CLIENT_ERROR("C022"),
         HTTP_GET_CLIENT_ERROR("C023"),
         HTTP_CONNECTION_ERROR("C024"),
+        IOTPLATFORM_REQUEST_ERROR("C025"),
 
         NOT_SUPPORTED_METHOD("C101"),
         PROVISIONING_ERROR("C114");;
